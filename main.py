@@ -1,0 +1,2038 @@
+import asyncio
+import logging
+import os
+import random
+import threading
+import time
+from typing import Optional
+
+from flask import Flask
+from pymongo import AsyncMongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+
+# =========================================================
+# НАСТРОЙКИ
+# =========================================================
+
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+
+# Строка подключения к MongoDB берётся ТОЛЬКО из переменной окружения.
+# Не вписывай пароль прямо в код.
+MONGO_URL = os.getenv("MONGO_URL")
+
+# Имя базы и названия коллекций ("папок") — прямо в коде.
+# База отдельная от старой игры (sheep_farm), чтобы данные не смешались.
+# Можно поменять названия на свои — Mongo создаст их сама при первой записи.
+MONGO_DB_NAME = "miraculous_game"
+
+COL_PLAYERS = "players"
+COL_FOX_SWAPS = "fox_swaps"
+COL_CHAT_MEMBERS = "chat_members"
+COL_TREE_EVENTS = "tree_events"
+COL_TREE_PARTICIPANTS = "tree_participants"
+
+ABILITY_COOLDOWN_SECONDS = 12 * 60 * 60
+TALISMAN_CHANGE_COOLDOWN_SECONDS = 24 * 60 * 60
+FREEZE_DURATION_SECONDS = 12 * 60 * 60
+PEACOCK_CHAIN_SECONDS = 12 * 60 * 60
+FOX_SWAP_SECONDS = 12 * 60 * 60
+MIRACLE_STONE_RESET_COST = 25
+MIRACLE_STONE_RESET_COOLDOWN_SECONDS = 24 * 60 * 60
+
+# 🎄 Новогодний ивент.
+TREE_GOAL = 100
+TREE_TOY_COOLDOWN_SECONDS = 12 * 60 * 60
+TREE_REWARD_STONES = 25
+
+# 🐢 Панцирь Черепахи.
+SHIELD_DURATION_SECONDS = 12 * 60 * 60
+SHIELD_MAX_ABSORBS = 3
+SHIELD_BREAK_FREEZE_SECONDS = 6 * 60 * 60
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+)
+
+logger = logging.getLogger(__name__)
+
+# Библиотека httpx пишет в логи полный адрес запросов к Telegram,
+# а в нём лежит токен бота. Прячем эти строки.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+# =========================================================
+# ТАЛИСМАНЫ
+# =========================================================
+
+TALISMANS = {
+    "ladybug": {
+        "name": "Божья коровка",
+        "emoji": "🐞",
+        "ability": "Отменяешь действие игрока",
+    },
+    "black_cat": {
+        "name": "Чёрный кот",
+        "emoji": "🐈‍⬛",
+        "ability": "Заморозка игрока на 12 часов",
+    },
+    "butterfly": {
+        "name": "Бражник",
+        "emoji": "🦋",
+        "ability": "Обнуляешь перезарядку силы игрока",
+    },
+    "peacock": {
+        "name": "Павлин",
+        "emoji": "🦚",
+        "ability": "Создаёшь цепь с игроком на 12 часов",
+    },
+    "fox": {
+        "name": "Лисица",
+        "emoji": "🦊",
+        "ability": "Меняешь талисманы двух игроков местами на 12 часов",
+    },
+    "bee": {
+        "name": "Пчела",
+        "emoji": "🐝",
+        "ability": "Перехватываешь чужую силу и направляешь её на другую цель",
+    },
+    "turtle": {
+        "name": "Черепаха",
+        "emoji": "🐢",
+        "ability": (
+            "Создаёшь панцирь, который действует 12 часов "
+            "(поглощает не больше 3 атак)"
+        ),
+    },
+}
+
+FIRST_TALISMAN = "ladybug"
+
+
+# =========================================================
+# MONGODB
+# =========================================================
+#
+# Коллекции:
+#   players           — _id = user_id, остальные поля = данные игрока
+#   fox_swaps         — временные обмены талисманов Лисицы
+#   chat_members      — кого бот видел в групповых чатах
+#   tree_events       — _id = chat_id, toys, completed
+#   tree_participants — chat_id + user_id, toys_hung, last_decorated_at,
+#                       reward_claimed
+
+mongo_client: Optional[AsyncMongoClient] = None
+mongo_db = None
+
+
+def players_col():
+    return mongo_db[COL_PLAYERS]
+
+
+def fox_swaps_col():
+    return mongo_db[COL_FOX_SWAPS]
+
+
+def chat_members_col():
+    return mongo_db[COL_CHAT_MEMBERS]
+
+
+def tree_events_col():
+    return mongo_db[COL_TREE_EVENTS]
+
+
+def tree_participants_col():
+    return mongo_db[COL_TREE_PARTICIPANTS]
+
+
+async def init_db() -> None:
+    global mongo_client, mongo_db
+
+    mongo_client = AsyncMongoClient(MONGO_URL)
+    mongo_db = mongo_client[MONGO_DB_NAME]
+
+    # Ранняя проверка подключения: если строка неверна — упадём сразу.
+    await mongo_client.admin.command("ping")
+
+    await fox_swaps_col().create_index(
+        [("first_user_id", 1), ("active", 1)]
+    )
+    await fox_swaps_col().create_index(
+        [("second_user_id", 1), ("active", 1)]
+    )
+    await chat_members_col().create_index(
+        [("chat_id", 1), ("user_id", 1)],
+        unique=True,
+    )
+    await tree_participants_col().create_index(
+        [("chat_id", 1), ("user_id", 1)],
+        unique=True,
+    )
+
+    logger.info("MongoDB подключена, база: %s", MONGO_DB_NAME)
+
+
+async def close_db() -> None:
+    if mongo_client is not None:
+        await mongo_client.close()
+
+
+def default_player(user_id: int, username: Optional[str]) -> dict:
+    return {
+        "user_id": user_id,
+        "username": username,
+        "talisman": FIRST_TALISMAN,
+        "ability_used": False,
+        "ability_used_at": None,
+        "last_talisman_change_at": None,
+        "miracle_stones": 0,
+        "last_cooldown_reset_at": None,
+        "frozen_until": None,
+        "frozen_by": None,
+        "cat_frozen_target_id": None,
+        "peacock_target_id": None,
+        "peacock_until": None,
+        "fox_pending_first_id": None,
+        "bee_pending_source_id": None,
+        "bee_pending_source_talisman": None,
+        "bee_pending_chat_id": None,
+        "shield_until": None,
+        "shield_charges": 0,
+    }
+
+
+def normalize_talisman(value) -> str:
+    aliases = {
+        "ladybug": "ladybug",
+        "Леди Баг": "ladybug",
+        "Божья коровка": "ladybug",
+
+        "black_cat": "black_cat",
+        "Чёрный кот": "black_cat",
+        "Черный кот": "black_cat",
+        "Супер кот": "black_cat",
+        "Супер-кот": "black_cat",
+
+        "butterfly": "butterfly",
+        "Бражник": "butterfly",
+        "Мотылёк": "butterfly",
+        "Мотылек": "butterfly",
+
+        "peacock": "peacock",
+        "Павлин": "peacock",
+
+        "fox": "fox",
+        "Лисица": "fox",
+        "Рыжая лисица": "fox",
+
+        "bee": "bee",
+        "Пчела": "bee",
+        "Пчёлка": "bee",
+        "Пчелка": "bee",
+
+        "turtle": "turtle",
+        "Черепаха": "turtle",
+    }
+    return aliases.get(value, FIRST_TALISMAN)
+
+
+async def save_player(player: dict) -> None:
+    document = dict(player)
+    document["_id"] = int(player["user_id"])
+
+    await players_col().replace_one(
+        {"_id": document["_id"]},
+        document,
+        upsert=True,
+    )
+
+
+# ---------------------------------------------------------
+# Обмены Лисицы
+# ---------------------------------------------------------
+
+async def restore_swap(swap_id) -> None:
+    # Атомарно «забираем» обмен: восстановить его сможет только один вызов.
+    swap = await fox_swaps_col().find_one_and_update(
+        {"_id": swap_id, "active": True},
+        {"$set": {"active": False}},
+    )
+
+    if swap is None:
+        return
+
+    players_to_restore = [
+        (int(swap["first_user_id"]), swap["first_original_talisman"]),
+        (int(swap["second_user_id"]), swap["second_original_talisman"]),
+    ]
+
+    for user_id, original_talisman in players_to_restore:
+        await players_col().update_one(
+            {"_id": user_id},
+            {"$set": {"talisman": normalize_talisman(original_talisman)}},
+        )
+
+
+async def expire_player_swaps(user_id: int) -> None:
+    cursor = fox_swaps_col().find(
+        {
+            "active": True,
+            "expires_at": {"$lte": time.time()},
+            "$or": [
+                {"first_user_id": user_id},
+                {"second_user_id": user_id},
+            ],
+        },
+        {"_id": 1},
+    )
+    rows = await cursor.to_list(length=None)
+
+    for row in rows:
+        await restore_swap(row["_id"])
+
+
+async def find_active_swap(user_id: int) -> Optional[dict]:
+    await expire_player_swaps(user_id)
+
+    return await fox_swaps_col().find_one(
+        {
+            "active": True,
+            "expires_at": {"$gt": time.time()},
+            "$or": [
+                {"first_user_id": user_id},
+                {"second_user_id": user_id},
+            ],
+        }
+    )
+
+
+async def create_fox_swap(first_user_id: int, second_user_id: int) -> bool:
+    if first_user_id == second_user_id:
+        return False
+
+    await expire_player_swaps(first_user_id)
+    await expire_player_swaps(second_user_id)
+
+    existing = await fox_swaps_col().find_one(
+        {
+            "active": True,
+            "expires_at": {"$gt": time.time()},
+            "$or": [
+                {"first_user_id": {"$in": [first_user_id, second_user_id]}},
+                {"second_user_id": {"$in": [first_user_id, second_user_id]}},
+            ],
+        }
+    )
+
+    if existing is not None:
+        return False
+
+    first_player = await players_col().find_one({"_id": first_user_id})
+    second_player = await players_col().find_one({"_id": second_user_id})
+
+    if first_player is None or second_player is None:
+        return False
+
+    first_original = normalize_talisman(first_player.get("talisman"))
+    second_original = normalize_talisman(second_player.get("talisman"))
+
+    # 🔒 Запрет обмена одинаковыми талисманами.
+    if first_original == second_original:
+        return False
+
+    await fox_swaps_col().insert_one(
+        {
+            "first_user_id": first_user_id,
+            "second_user_id": second_user_id,
+            "first_original_talisman": first_original,
+            "second_original_talisman": second_original,
+            "expires_at": time.time() + FOX_SWAP_SECONDS,
+            "active": True,
+        }
+    )
+
+    await players_col().update_one(
+        {"_id": first_user_id},
+        {"$set": {"talisman": second_original}},
+    )
+    await players_col().update_one(
+        {"_id": second_user_id},
+        {"$set": {"talisman": first_original}},
+    )
+
+    return True
+
+
+# ---------------------------------------------------------
+# Игроки
+# ---------------------------------------------------------
+
+async def get_player(user_id: int, username: Optional[str] = None) -> dict:
+    await expire_player_swaps(user_id)
+
+    document = await players_col().find_one({"_id": user_id})
+
+    if document is None:
+        player = default_player(user_id, username)
+        player["last_talisman_change_at"] = time.time()
+        await save_player(player)
+        return player
+
+    player = dict(document)
+    player.pop("_id", None)
+
+    changed = False
+    defaults = default_player(user_id, username)
+    for key, value in defaults.items():
+        if key not in player:
+            player[key] = value
+            changed = True
+
+    player["user_id"] = user_id
+
+    if username and player.get("username") != username:
+        player["username"] = username
+        changed = True
+
+    normalized = normalize_talisman(player.get("talisman"))
+    if player.get("talisman") != normalized:
+        player["talisman"] = normalized
+        changed = True
+
+    if changed:
+        await save_player(player)
+
+    return player
+
+
+async def remember_chat_member(chat_id: int, user) -> None:
+    if chat_id is None or user is None or getattr(user, "is_bot", True):
+        return
+
+    await chat_members_col().update_one(
+        {"chat_id": chat_id, "user_id": user.id},
+        {
+            "$set": {
+                "username": user.username,
+                "last_seen_at": time.time(),
+            }
+        },
+        upsert=True,
+    )
+
+    await get_player(user.id, user.username)
+
+
+async def random_chat_member(
+    chat_id: int,
+    excluded_user_ids: set[int],
+    skip_shielded: bool = False,
+) -> Optional[dict]:
+    cursor = chat_members_col().find(
+        {"chat_id": chat_id},
+        {"user_id": 1},
+    )
+    rows = await cursor.to_list(length=None)
+
+    candidates = []
+    for row in rows:
+        user_id = int(row["user_id"])
+        if user_id in excluded_user_ids:
+            continue
+        if await find_active_swap(user_id):
+            continue
+        if skip_shielded:
+            shield_doc = await players_col().find_one(
+                {"_id": user_id},
+                {"shield_until": 1, "shield_charges": 1},
+            )
+            if shield_doc and has_shield(shield_doc):
+                continue
+        candidates.append(user_id)
+
+    if not candidates:
+        return None
+
+    return await get_player(random.choice(candidates))
+
+
+async def track_chat_participants(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    message = update.message
+    if message is None or message.chat.type not in {"group", "supergroup"}:
+        return
+
+    if message.from_user is not None:
+        await remember_chat_member(message.chat_id, message.from_user)
+
+    replied_message = message.reply_to_message
+    if replied_message and replied_message.from_user is not None:
+        await remember_chat_member(
+            message.chat_id,
+            replied_message.from_user,
+        )
+
+
+# =========================================================
+# ТАЙМЕРЫ И СОСТОЯНИЯ
+# =========================================================
+
+def now() -> float:
+    return time.time()
+
+
+def _plural_ru(n: int, one: str, few: str, many: str) -> str:
+    n = abs(n) % 100
+    if 11 <= n <= 14:
+        return many
+    n %= 10
+    if n == 1:
+        return one
+    if 2 <= n <= 4:
+        return few
+    return many
+
+
+def format_timer(seconds_left: float) -> str:
+    seconds_left = max(0, int(seconds_left))
+    hours = seconds_left // 3600
+    minutes = (seconds_left % 3600) // 60
+    return (
+        f"{hours} {_plural_ru(hours, 'час', 'часа', 'часов')} "
+        f"{minutes} {_plural_ru(minutes, 'минута', 'минуты', 'минут')}"
+    )
+
+
+def talisman_emoji(player: dict) -> str:
+    talisman = normalize_talisman(player.get("talisman"))
+    return TALISMANS[talisman]["emoji"]
+
+
+def ability_time_left(player: dict) -> float:
+    if not player.get("ability_used"):
+        return 0
+    used_at = player.get("ability_used_at")
+    if not used_at:
+        return 0
+    return max(0, ABILITY_COOLDOWN_SECONDS - (now() - float(used_at)))
+
+
+def is_frozen(player: dict) -> bool:
+    frozen_until = player.get("frozen_until")
+    if not frozen_until:
+        return False
+    return now() < float(frozen_until)
+
+
+def frozen_time_left(player: dict) -> float:
+    frozen_until = player.get("frozen_until")
+    if not frozen_until:
+        return 0
+    return max(0, float(frozen_until) - now())
+
+
+def mark_ability_used(player: dict) -> None:
+    player["ability_used"] = True
+    player["ability_used_at"] = now()
+
+
+# ---------------------------------------------------------
+# 🐢 Панцирь Черепахи
+# ---------------------------------------------------------
+
+def has_shield(player: dict) -> bool:
+    shield_until = player.get("shield_until")
+    charges = int(player.get("shield_charges") or 0)
+
+    if not shield_until or charges <= 0:
+        return False
+
+    return now() < float(shield_until)
+
+
+def clear_shield(player: dict) -> None:
+    player["shield_until"] = None
+    player["shield_charges"] = 0
+
+
+async def absorb_attack(target: dict) -> Optional[dict]:
+    """
+    Если у цели есть панцирь — поглощает одну атаку и возвращает
+    {"remaining": сколько ещё поглощений, "broken": разбит ли панцирь}.
+    Если панциря нет — возвращает None.
+    """
+    if not has_shield(target):
+        return None
+
+    charges = int(target.get("shield_charges") or 0) - 1
+    broken = charges <= 0
+
+    if broken:
+        clear_shield(target)
+    else:
+        target["shield_charges"] = charges
+
+    await save_player(target)
+
+    return {"remaining": max(0, charges), "broken": broken}
+
+
+def absorbed_text(emoji: str, absorbed: dict) -> str:
+    if absorbed["broken"]:
+        tail = "💥 Панцирь разбит и больше не защищает"
+    else:
+        tail = f"🛡 Осталось поглощений: {absorbed['remaining']}"
+
+    return (
+        f"{emoji} Талисман использован!\n"
+        "🐢 Панцирь поглотил атаку — способность потрачена впустую\n"
+        f"{tail}"
+    )
+
+
+async def finish_absorbed_attack(
+    update: Update,
+    attacker_id: int,
+    emoji: str,
+    absorbed: dict,
+) -> None:
+    """Способность атакующего тратится, камней и эффекта нет."""
+    attacker = await get_player(attacker_id)
+    mark_ability_used(attacker)
+    await save_player(attacker)
+
+    await update.message.reply_text(absorbed_text(emoji, absorbed))
+
+
+def grant_miracle_stones(player: dict) -> int:
+    amount = random.randint(5, 25)
+    player["miracle_stones"] = int(player.get("miracle_stones", 0)) + amount
+    return amount
+
+
+async def get_peacock_chain_target(player: dict):
+    target_id = player.get("peacock_target_id")
+    chain_until = player.get("peacock_until")
+
+    if not target_id or not chain_until:
+        return None
+
+    if now() >= float(chain_until):
+        player["peacock_target_id"] = None
+        player["peacock_until"] = None
+        await save_player(player)
+        return None
+
+    return await get_player(int(target_id))
+
+
+async def resolve_effect_target(target: dict) -> dict:
+    linked_target = await get_peacock_chain_target(target)
+    if linked_target is None:
+        return target
+    if linked_target["user_id"] == target["user_id"]:
+        return target
+    return linked_target
+
+
+# =========================================================
+# ПРОФИЛЬ
+# =========================================================
+
+def profile_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "🔄 Сменить талисман",
+                    callback_data="change_talisman",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "🛒 Перейти в магазин",
+                    callback_data="shop",
+                )
+            ],
+        ]
+    )
+
+
+def profile_text(player: dict) -> str:
+    emoji = talisman_emoji(player)
+    remaining = ability_time_left(player)
+    stones = int(player.get("miracle_stones", 0))
+
+    if remaining > 0:
+        return (
+            f"{emoji} Талисман: Перезаряжается\n"
+            f"💎 Камни чудес: {stones}\n"
+            "⏳ Следующая способность через: "
+            f"{format_timer(remaining)}"
+        )
+
+    return (
+        f"{emoji} Талисман: Готов к активации\n"
+        f"💎 Камни чудес: {stones}\n"
+        "⌛️ Способность готова к активации!"
+    )
+
+
+async def show_profile(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    player = await get_player(
+        update.effective_user.id,
+        update.effective_user.username,
+    )
+
+    text = profile_text(player)
+
+    if update.callback_query:
+        await update.callback_query.edit_message_text(
+            text,
+            reply_markup=profile_keyboard(),
+        )
+    elif update.message:
+        await update.message.reply_text(
+            text,
+            reply_markup=profile_keyboard(),
+        )
+
+
+async def start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    await show_profile(update, context)
+
+
+async def profile_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    await show_profile(update, context)
+
+
+# =========================================================
+# ОТВЕТЫ ДЛЯ /POWER
+# =========================================================
+
+async def reply_already_used(
+    update: Update,
+    player: dict,
+) -> None:
+    await update.message.reply_text(
+        f"{talisman_emoji(player)} Талисман уже использован!\n"
+        "⏳ Подожди: "
+        f"{format_timer(ability_time_left(player))}",
+        reply_markup=ability_reset_keyboard(player["user_id"]),
+    )
+
+
+def ability_reset_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton(
+                "🔄 Сбросить перезарядку",
+                callback_data=f"reset_cooldown:{int(user_id)}",
+            )
+        ]]
+    )
+
+
+async def reply_not_used(
+    update: Update,
+    player: dict,
+) -> None:
+    await update.message.reply_text(
+        f"{talisman_emoji(player)} Талисман не использован!\n"
+        "🎲 Ответь командой в ответ на сообщение игрока"
+    )
+
+
+async def reply_frozen(
+    update: Update,
+    player: dict,
+) -> None:
+    await update.message.reply_text(
+        "🐈‍⬛ Заморозка действует!\n"
+        "⏳ Подожди: "
+        f"{format_timer(frozen_time_left(player))}"
+    )
+
+
+# =========================================================
+# СПОСОБНОСТИ ЛЕДИ БАГ
+# =========================================================
+
+async def cancel_cat_freeze(cat: dict) -> None:
+    frozen_target_id = cat.get("cat_frozen_target_id")
+    if not frozen_target_id:
+        return
+
+    frozen_target = await get_player(int(frozen_target_id))
+    if frozen_target.get("frozen_by") == cat["user_id"]:
+        frozen_target["frozen_until"] = None
+        frozen_target["frozen_by"] = None
+        await save_player(frozen_target)
+
+    cat["cat_frozen_target_id"] = None
+    await save_player(cat)
+
+
+async def cancel_current_freeze(target: dict) -> None:
+    frozen_by = target.get("frozen_by")
+    if not frozen_by:
+        return
+
+    cat = await get_player(int(frozen_by))
+    if cat.get("cat_frozen_target_id") == target["user_id"]:
+        cat["cat_frozen_target_id"] = None
+        await save_player(cat)
+
+    target["frozen_until"] = None
+    target["frozen_by"] = None
+    await save_player(target)
+
+
+# =========================================================
+# СПОСОБНОСТЬ ЛИСИЦЫ
+# =========================================================
+
+async def use_fox_power(
+    update: Update,
+    player: dict,
+    selected_player: dict,
+    chat_id: int,
+) -> None:
+    fox_user_id = int(player["user_id"])
+    first_id = int(selected_player["user_id"])
+
+    if update.effective_chat.type not in {"group", "supergroup"}:
+        await update.message.reply_text(
+            "🦊 Талисман не использован!\n"
+            "🎲 Лисицу можно использовать только в групповом чате"
+        )
+        return
+
+    if await find_active_swap(first_id):
+        await update.message.reply_text(
+            "🦊 Талисман не использован!\n"
+            "🎲 Этот игрок уже участвует во временном обмене"
+        )
+        return
+
+    # 🔒 Проверка на одинаковые талисманы (первый выбор Лисицы).
+    if normalize_talisman(player.get("talisman")) == \
+       normalize_talisman(selected_player.get("talisman")):
+        await update.message.reply_text(
+            "🦊 Талисман не использован!\n"
+            "🎲 У вас одинаковые талисманы — обмен бессмысленен"
+        )
+        return
+
+    second_player = await random_chat_member(
+        chat_id,
+        {fox_user_id, first_id},
+        skip_shielded=True,
+    )
+
+    if second_player is None:
+        await update.message.reply_text(
+            "🦊 Талисман не использован!\n"
+            "🎲 Не нашёл второго игрока для обмена. "
+            "Бот выбирает среди людей, чьи сообщения видел в этом чате."
+        )
+        return
+
+    # 🔒 Проверка на одинаковые талисманы (случайный второй игрок).
+    if normalize_talisman(selected_player.get("talisman")) == \
+       normalize_talisman(second_player.get("talisman")):
+        await update.message.reply_text(
+            "🦊 Талисман не использован!\n"
+            "🎲 Подходящая пара не нашлась: "
+            "у случайного второго игрока такой же талисман"
+        )
+        return
+
+    # 🐢 Панцирь цели поглощает обмен.
+    absorbed = await absorb_attack(selected_player)
+    if absorbed:
+        await finish_absorbed_attack(update, fox_user_id, "🦊", absorbed)
+        return
+
+    success = await create_fox_swap(first_id, int(second_player["user_id"]))
+    if not success:
+        await update.message.reply_text(
+            "🦊 Талисман не использован!\n"
+            "🎲 Не удалось выполнить обмен. "
+            "Нужны два игрока с разными талисманами, "
+            "не участвующие в другом обмене"
+        )
+        return
+
+    player = await get_player(fox_user_id)
+    mark_ability_used(player)
+    grant_miracle_stones(player)
+    await save_player(player)
+
+    await update.message.reply_text(
+        "🦊 Талисман использован!\n"
+        "🎲 Способность: Меняешь талисманы двух игроков "
+        "местами на 12 часов"
+    )
+
+
+def clear_bee_pending_source(player: dict) -> None:
+    player["bee_pending_source_id"] = None
+    player["bee_pending_source_talisman"] = None
+    player["bee_pending_chat_id"] = None
+
+
+async def apply_borrowed_power(
+    update: Update,
+    source: dict,
+    direct_target: dict,
+) -> str:
+    """
+    Возвращает статус:
+      "ok"            — способность сработала;
+      "shield_broken" — Кот разрушил панцирь цели;
+      "absorbed"      — панцирь цели поглотил атаку;
+      "failed"        — способность не сработала (причина уже в чате).
+    """
+    source_talisman = normalize_talisman(source.get("talisman"))
+    source_id = int(source["user_id"])
+    target_id = int(direct_target["user_id"])
+
+    if source_talisman == "bee":
+        await update.message.reply_text(
+            "🐝 Талисман не использован!\n"
+            "🎲 Пчела не может перехватить ход другой Пчелы"
+        )
+        return "failed"
+
+    if source_talisman == "fox":
+        if await find_active_swap(source_id):
+            await update.message.reply_text(
+                "🐝 Талисман не использован!\n"
+                "🎲 Источник силы уже участвует в обмене талисманов"
+            )
+            return "failed"
+
+        if await find_active_swap(target_id):
+            await update.message.reply_text(
+                "🐝 Талисман не использован!\n"
+                "🎲 Выбранная цель уже участвует в обмене талисманов"
+            )
+            return "failed"
+
+        # 🔒 Проверка на одинаковые талисманы источника и цели.
+        source_current = await get_player(source_id)
+        if normalize_talisman(source_current.get("talisman")) == \
+           normalize_talisman(direct_target.get("talisman")):
+            await update.message.reply_text(
+                "🐝 Талисман не использован!\n"
+                "🎲 У источника и цели одинаковые талисманы — "
+                "обмен бессмысленен"
+            )
+            return "failed"
+
+        # 🐢 Панцирь цели поглощает обмен.
+        absorbed = await absorb_attack(direct_target)
+        if absorbed:
+            await update.message.reply_text(absorbed_text("🐝", absorbed))
+            return "absorbed"
+
+        if not await create_fox_swap(source_id, target_id):
+            await update.message.reply_text(
+                "🐝 Талисман не использован!\n"
+                "🎲 Не удалось поменять талисманы источника и цели"
+            )
+            return "failed"
+
+        return "ok"
+
+    effect_target = await resolve_effect_target(direct_target)
+    effect_target_id = int(effect_target["user_id"])
+    current_time = now()
+
+    if source_talisman == "black_cat":
+        if effect_target_id == source_id:
+            await update.message.reply_text(
+                "🐝 Талисман не использован!\n"
+                "🎲 Нельзя направить способность на её источник"
+            )
+            return "failed"
+
+        freeze_seconds = FREEZE_DURATION_SECONDS
+        shield_broken = False
+
+        # 🐢 Кот разрушает панцирь целиком, но заморозка короче.
+        if has_shield(effect_target):
+            clear_shield(effect_target)
+            freeze_seconds = SHIELD_BREAK_FREEZE_SECONDS
+            shield_broken = True
+
+        effect_target["frozen_until"] = current_time + freeze_seconds
+        effect_target["frozen_by"] = source_id
+        source["cat_frozen_target_id"] = effect_target_id
+        await save_player(effect_target)
+        await save_player(source)
+        return "shield_broken" if shield_broken else "ok"
+
+    if source_talisman == "butterfly":
+        if effect_target_id == source_id:
+            await update.message.reply_text(
+                "🐝 Талисман не использован!\n"
+                "🎲 Нельзя направить способность на её источник"
+            )
+            return "failed"
+
+        # 🐢 Панцирь цели поглощает атаку.
+        absorbed = await absorb_attack(effect_target)
+        if absorbed:
+            await update.message.reply_text(absorbed_text("🐝", absorbed))
+            return "absorbed"
+
+        effect_target["ability_used"] = False
+        effect_target["ability_used_at"] = None
+        await save_player(effect_target)
+        return "ok"
+
+    if source_talisman == "peacock":
+        # 🐢 Панцирь цели поглощает цепь.
+        absorbed = await absorb_attack(direct_target)
+        if absorbed:
+            await update.message.reply_text(absorbed_text("🐝", absorbed))
+            return "absorbed"
+
+        source["peacock_target_id"] = target_id
+        source["peacock_until"] = current_time + PEACOCK_CHAIN_SECONDS
+        await save_player(source)
+        return "ok"
+
+    if source_talisman == "ladybug":
+        active_swap = await find_active_swap(target_id)
+        if active_swap:
+            await restore_swap(active_swap["_id"])
+            direct_target = await get_player(target_id)
+            effect_target = await resolve_effect_target(direct_target)
+
+        if normalize_talisman(direct_target.get("talisman")) == "black_cat":
+            await cancel_cat_freeze(direct_target)
+
+        if effect_target.get("frozen_by"):
+            await cancel_current_freeze(effect_target)
+
+        return "ok"
+
+    if source_talisman == "turtle":
+        direct_target["shield_until"] = current_time + SHIELD_DURATION_SECONDS
+        direct_target["shield_charges"] = SHIELD_MAX_ABSORBS
+        await save_player(direct_target)
+        return "ok"
+
+    await update.message.reply_text(
+        "🐝 Талисман не использован!\n"
+        "🎲 Не удалось определить способность источника"
+    )
+    return "failed"
+
+
+async def use_bee_power(
+    update: Update,
+    player: dict,
+    selected_player: dict,
+    chat_id: int,
+) -> None:
+    bee_user_id = int(player["user_id"])
+    selected_id = int(selected_player["user_id"])
+
+    if update.effective_chat.type not in {"group", "supergroup"}:
+        await update.message.reply_text(
+            "🐝 Талисман не использован!\n"
+            "🎲 Пчелу можно использовать только в групповом чате"
+        )
+        return
+
+    source_id = player.get("bee_pending_source_id")
+
+    if source_id is None:
+        if selected_id == bee_user_id:
+            await update.message.reply_text(
+                "🐝 Талисман не использован!\n"
+                "🎲 Нельзя выбрать себя источником силы"
+            )
+            return
+
+        source_talisman = normalize_talisman(selected_player.get("talisman"))
+
+        if source_talisman == "bee":
+            await update.message.reply_text(
+                "🐝 Талисман не использован!\n"
+                "🎲 Пчела не может перехватить ход другой Пчелы"
+            )
+            return
+
+        if is_frozen(selected_player) or ability_time_left(selected_player) > 0:
+            await update.message.reply_text(
+                "🐝 Талисман не использован!\n"
+                "🎲 У игрока недостаточно ходов, "
+                "чтобы воспользоваться его способностью."
+            )
+            return
+
+        player["bee_pending_source_id"] = selected_id
+        player["bee_pending_source_talisman"] = source_talisman
+        player["bee_pending_chat_id"] = int(chat_id)
+        await save_player(player)
+
+        await update.message.reply_text(
+            "🐝 Талисман не использован!\n"
+            "🎲 Ответь на сообщение другого игрока, "
+            "чтобы использовать способность."
+        )
+        return
+
+    if player.get("bee_pending_chat_id") != int(chat_id):
+        await update.message.reply_text(
+            "🐝 Талисман не использован!\n"
+            "🎲 Выбери цель в том же чате, где выбрала источник"
+        )
+        return
+
+    source_id = int(source_id)
+    if selected_id == source_id:
+        await update.message.reply_text(
+            "🐝 Талисман не использован!\n"
+            "🎲 Выбери другого игрока, на кого применить силу"
+        )
+        return
+
+    if selected_id == bee_user_id:
+        await update.message.reply_text(
+            "🐝 Талисман не использован!\n"
+            "🎲 Нельзя направить перехваченную силу на себя"
+        )
+        return
+
+    source = await get_player(source_id)
+    current_source_talisman = normalize_talisman(source.get("talisman"))
+
+    if current_source_talisman != player.get("bee_pending_source_talisman"):
+        clear_bee_pending_source(player)
+        await save_player(player)
+        await update.message.reply_text(
+            "🐝 Талисман не использован!\n"
+            "🎲 Талисман выбранного источника изменился. "
+            "Выбери источник силы заново."
+        )
+        return
+
+    if (
+        is_frozen(source)
+        or ability_time_left(source) > 0
+        or current_source_talisman == "bee"
+    ):
+        clear_bee_pending_source(player)
+        await save_player(player)
+        await update.message.reply_text(
+            "🐝 Талисман не использован!\n"
+            "🎲 У игрока недостаточно ходов, "
+            "чтобы воспользоваться его способностью."
+        )
+        return
+
+    status = await apply_borrowed_power(update, source, selected_player)
+    if status == "failed":
+        return
+
+    source = await get_player(source_id)
+    player = await get_player(bee_user_id)
+    clear_bee_pending_source(player)
+
+    mark_ability_used(source)
+    mark_ability_used(player)
+
+    # 🐢 Поглощённая атака: способность потрачена, камней нет.
+    if status != "absorbed":
+        grant_miracle_stones(player)
+
+    await save_player(source)
+    await save_player(player)
+
+    if status == "absorbed":
+        return
+
+    if status == "shield_broken":
+        await update.message.reply_text(
+            "🐝 Талисман использован!\n"
+            "💥 Панцирь разрушен! Игрок заморожен "
+            f"на {SHIELD_BREAK_FREEZE_SECONDS // 3600} часов"
+        )
+        return
+
+    await update.message.reply_text(
+        "🐝 Талисман использован!\n"
+        "🎲 Способность: Перехватываешь чужую силу "
+        "и направляешь её на другую цель."
+    )
+
+
+# =========================================================
+# /POWER
+# =========================================================
+
+async def power(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    message = update.message
+    if message is None:
+        return
+
+    if message.chat.type in {"group", "supergroup"}:
+        if update.effective_user is not None:
+            await remember_chat_member(message.chat_id, update.effective_user)
+
+    player = await get_player(
+        update.effective_user.id,
+        update.effective_user.username,
+    )
+
+    if is_frozen(player):
+        await reply_frozen(update, player)
+        return
+
+    if ability_time_left(player) > 0:
+        await reply_already_used(update, player)
+        return
+
+    reply = message.reply_to_message
+    if reply is None or reply.from_user is None:
+        await reply_not_used(update, player)
+        return
+
+    target_user = reply.from_user
+    if target_user.is_bot:
+        await reply_not_used(update, player)
+        return
+
+    if message.chat.type in {"group", "supergroup"}:
+        await remember_chat_member(message.chat_id, target_user)
+
+    direct_target = await get_player(target_user.id, target_user.username)
+    talisman = normalize_talisman(player.get("talisman"))
+
+    if target_user.id == player["user_id"]:
+        await message.reply_text(
+            f"{talisman_emoji(player)} Талисман не использован!\n"
+            "🎲 Нельзя использовать способность на себя"
+        )
+        return
+
+    if talisman == "fox":
+        await use_fox_power(update, player, direct_target, message.chat_id)
+        return
+
+    if talisman == "bee":
+        await use_bee_power(update, player, direct_target, message.chat_id)
+        return
+
+    effect_target = await resolve_effect_target(direct_target)
+    current_time = now()
+
+    # =====================================================
+    # БОЖЬЯ КОРОВКА
+    # =====================================================
+
+    if talisman == "ladybug":
+        active_swap = await find_active_swap(direct_target["user_id"])
+
+        if active_swap:
+            await restore_swap(active_swap["_id"])
+            direct_target = await get_player(
+                target_user.id,
+                target_user.username,
+            )
+            effect_target = await resolve_effect_target(direct_target)
+
+        if normalize_talisman(direct_target.get("talisman")) == "black_cat":
+            await cancel_cat_freeze(direct_target)
+
+        if effect_target.get("frozen_by"):
+            await cancel_current_freeze(effect_target)
+
+        player = await get_player(player["user_id"])
+        mark_ability_used(player)
+        grant_miracle_stones(player)
+        await save_player(player)
+
+        await message.reply_text(
+            "🐞 Талисман использован!\n"
+            "🎲 Способность: Отменяешь действие игрока"
+        )
+        return
+
+    # =====================================================
+    # ЧЁРНЫЙ КОТ
+    # =====================================================
+
+    if talisman == "black_cat":
+        if effect_target["user_id"] == player["user_id"]:
+            await reply_not_used(update, player)
+            return
+
+        freeze_seconds = FREEZE_DURATION_SECONDS
+        shield_broken = False
+
+        # 🐢 Кот разрушает панцирь целиком, но заморозка короче.
+        if has_shield(effect_target):
+            clear_shield(effect_target)
+            freeze_seconds = SHIELD_BREAK_FREEZE_SECONDS
+            shield_broken = True
+
+        effect_target["frozen_until"] = current_time + freeze_seconds
+        effect_target["frozen_by"] = player["user_id"]
+        await save_player(effect_target)
+
+        player = await get_player(player["user_id"])
+        player["cat_frozen_target_id"] = effect_target["user_id"]
+        mark_ability_used(player)
+        grant_miracle_stones(player)
+        await save_player(player)
+
+        if shield_broken:
+            await message.reply_text(
+                "🐈‍⬛ Талисман использован!\n"
+                "💥 Панцирь разрушен! Игрок заморожен "
+                f"на {SHIELD_BREAK_FREEZE_SECONDS // 3600} часов"
+            )
+            return
+
+        await message.reply_text(
+            "🐈‍⬛ Талисман использован!\n"
+            "🎲 Способность: Заморозка игрока на 12 часов"
+        )
+        return
+
+    # =====================================================
+    # БРАЖНИК
+    # =====================================================
+
+    if talisman == "butterfly":
+        if effect_target["user_id"] == player["user_id"]:
+            await reply_not_used(update, player)
+            return
+
+        # 🐢 Панцирь цели поглощает атаку.
+        absorbed = await absorb_attack(effect_target)
+        if absorbed:
+            await finish_absorbed_attack(
+                update,
+                player["user_id"],
+                "🦋",
+                absorbed,
+            )
+            return
+
+        effect_target["ability_used"] = False
+        effect_target["ability_used_at"] = None
+        await save_player(effect_target)
+
+        player = await get_player(player["user_id"])
+        mark_ability_used(player)
+        grant_miracle_stones(player)
+        await save_player(player)
+
+        await message.reply_text(
+            "🦋 Талисман использован!\n"
+            "🎲 Способность: Обнуляешь перезарядку силы игрока."
+        )
+        return
+
+    # =====================================================
+    # ПАВЛИН
+    # =====================================================
+
+    if talisman == "peacock":
+        # 🐢 Панцирь цели поглощает цепь.
+        absorbed = await absorb_attack(direct_target)
+        if absorbed:
+            await finish_absorbed_attack(
+                update,
+                player["user_id"],
+                "🦚",
+                absorbed,
+            )
+            return
+
+        player["peacock_target_id"] = direct_target["user_id"]
+        player["peacock_until"] = current_time + PEACOCK_CHAIN_SECONDS
+
+        mark_ability_used(player)
+        grant_miracle_stones(player)
+        await save_player(player)
+
+        await message.reply_text(
+            "🦚 Талисман использован!\n"
+            "🎲 Способность: Создаёшь цепь "
+            "с игроком на 12 часов"
+        )
+        return
+
+    # =====================================================
+    # ЧЕРЕПАХА
+    # =====================================================
+
+    if talisman == "turtle":
+        direct_target["shield_until"] = current_time + SHIELD_DURATION_SECONDS
+        direct_target["shield_charges"] = SHIELD_MAX_ABSORBS
+        await save_player(direct_target)
+
+        player = await get_player(player["user_id"])
+        mark_ability_used(player)
+        grant_miracle_stones(player)
+        await save_player(player)
+
+        await message.reply_text(
+            "🐢 Талисман использован!\n"
+            "🎲 Способность: Создаёшь панцирь, "
+            "который действует 12 часов "
+            "(поглощает не больше 3 атак)"
+        )
+        return
+
+
+# =========================================================
+# СМЕНА ТАЛИСМАНА
+# =========================================================
+
+async def change_talisman(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    query = update.callback_query
+    player = await get_player(query.from_user.id)
+
+    active_swap = await find_active_swap(player["user_id"])
+
+    if active_swap:
+        await query.answer(
+            "🦊 Талисманы временно поменяны местами. "
+            "Подожди окончания обмена!",
+            show_alert=True,
+        )
+        return
+
+    last_change = player.get("last_talisman_change_at")
+
+    if last_change is not None:
+        elapsed = now() - float(last_change)
+        if elapsed < TALISMAN_CHANGE_COOLDOWN_SECONDS:
+            await query.answer(
+                "⏳ Менять талисман можно раз в 24 часа!",
+                show_alert=True,
+            )
+            return
+
+    current_talisman = normalize_talisman(player.get("talisman"))
+
+    choices = [
+        talisman
+        for talisman in TALISMANS
+        if talisman != current_talisman
+    ]
+
+    new_talisman = random.choice(choices)
+
+    player["talisman"] = new_talisman
+    player["last_talisman_change_at"] = now()
+    player["fox_pending_first_id"] = None
+
+    await save_player(player)
+
+    emoji = TALISMANS[new_talisman]["emoji"]
+    alert_text = (
+        f"{emoji} Талисман изменён.\n"
+        "⏳ Следующая смена через 24 часа!"
+    )
+
+    await query.answer(alert_text, show_alert=True)
+
+    try:
+        await query.edit_message_text(
+            profile_text(player),
+            reply_markup=profile_keyboard(),
+        )
+    except Exception:
+        logger.info(
+            "Не удалось обновить сообщение профиля после смены."
+        )
+
+
+# =========================================================
+# МАГАЗИН
+# =========================================================
+
+async def open_shop(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    await update.callback_query.answer(
+        "🛒 Магазин будет доступен в следующем обновлении!",
+        show_alert=True,
+    )
+
+
+async def reset_ability_cooldown(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    query = update.callback_query
+    _, _, owner_id_text = query.data.partition(":")
+
+    try:
+        owner_id = int(owner_id_text)
+    except ValueError:
+        await query.answer(
+            "⚠️ Кнопка сброса недействительна.",
+            show_alert=True,
+        )
+        return
+
+    if query.from_user.id != owner_id:
+        await query.answer(
+            "Эта кнопка сброса предназначена другому игроку.",
+            show_alert=True,
+        )
+        return
+
+    player = await get_player(
+        query.from_user.id,
+        query.from_user.username,
+    )
+
+    if ability_time_left(player) <= 0:
+        await query.answer(
+            "⌛️ Способность уже готова к активации!",
+            show_alert=True,
+        )
+        return
+
+    last_reset = player.get("last_cooldown_reset_at")
+    if last_reset is not None:
+        elapsed = now() - float(last_reset)
+        if elapsed < MIRACLE_STONE_RESET_COOLDOWN_SECONDS:
+            await query.answer(
+                "⏳ Сбрасывать перезарядку можно раз в день!",
+                show_alert=True,
+            )
+            return
+
+    stones = int(player.get("miracle_stones", 0))
+    if stones < MIRACLE_STONE_RESET_COST:
+        await query.answer(
+            "💎 Недостаточно камней чудес!\n"
+            f"Нужно: {MIRACLE_STONE_RESET_COST}. "
+            f"У тебя: {stones}.",
+            show_alert=True,
+        )
+        return
+
+    player["miracle_stones"] = stones - MIRACLE_STONE_RESET_COST
+    player["ability_used"] = False
+    player["ability_used_at"] = None
+    player["last_cooldown_reset_at"] = now()
+    await save_player(player)
+
+    await query.answer(
+        "✨ Перезарядка сброшена! "
+        "Способность готова к активации.",
+        show_alert=True,
+    )
+
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        logger.info(
+            "Не удалось убрать кнопку сброса перезарядки."
+        )
+
+
+# =========================================================
+# 🎄 НОВОГОДНИЙ ИВЕНТ: ЁЛКА
+# =========================================================
+
+def tree_text(toys: int) -> str:
+    return (
+        "🎄 Новогодняя ёлка\n"
+        f"💫 Украшено: {toys} из {TREE_GOAL}"
+    )
+
+
+def tree_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton(
+                "🤌🏻 Повесить игрушку",
+                callback_data="tree_decorate",
+            )
+        ]]
+    )
+
+
+def tree_reward_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton(
+                "🎁 Получить награду",
+                callback_data="tree_reward",
+            )
+        ]]
+    )
+
+
+def tree_reward_text() -> str:
+    return (
+        "🎉 Ёлка полностью украшена!\n"
+        "🌟 Вместе вы повесили все 100 игрушек — "
+        "теперь она сияет на весь чат!\n\n"
+        "🎁 Каждый, кто повесил хотя бы одну игрушку, получает подарок: "
+        f"{TREE_REWARD_STONES} 💎 камней чудес.\n"
+        "Нажми на кнопку ниже, чтобы забрать награду!"
+    )
+
+
+def tree_is_finished(tree: dict) -> bool:
+    return bool(tree.get("completed")) or int(tree.get("toys", 0)) >= TREE_GOAL
+
+
+async def get_tree(chat_id: int) -> dict:
+    try:
+        await tree_events_col().update_one(
+            {"_id": chat_id},
+            {"$setOnInsert": {"toys": 0, "completed": False}},
+            upsert=True,
+        )
+    except DuplicateKeyError:
+        # Другой запрос создал документ одновременно с нами — это нормально.
+        pass
+
+    document = await tree_events_col().find_one({"_id": chat_id})
+
+    return {
+        "toys": int(document["toys"]),
+        "completed": bool(document.get("completed")),
+    }
+
+
+async def rollback_participant(
+    chat_id: int,
+    user_id: int,
+    before: Optional[dict],
+) -> None:
+    """Откатывает отметку игрока, если игрушку повесить не удалось."""
+    if before is None:
+        await tree_participants_col().delete_one(
+            {"chat_id": chat_id, "user_id": user_id}
+        )
+        return
+
+    await tree_participants_col().update_one(
+        {"chat_id": chat_id, "user_id": user_id},
+        {
+            "$inc": {"toys_hung": -1},
+            "$set": {"last_decorated_at": before.get("last_decorated_at")},
+        },
+    )
+
+
+async def decorate_tree(chat_id: int, user_id: int) -> dict:
+    """
+    Пытается повесить игрушку. Использует атомарные операции MongoDB,
+    чтобы одновременные нажатия не ломали счётчик и кулдаун.
+
+    Возвращает {"status": ..., ...}:
+      - "finished"  — ивент уже завершён;
+      - "cooldown"  — кулдаун не прошёл (seconds_left);
+      - "ok"        — игрушка повешена (toys);
+      - "completed" — повешена последняя игрушка (toys).
+    """
+    tree = await get_tree(chat_id)
+
+    if tree_is_finished(tree):
+        return {"status": "finished", "toys": tree["toys"]}
+
+    current_time = time.time()
+    cooldown_edge = current_time - TREE_TOY_COOLDOWN_SECONDS
+
+    # Шаг 1: атомарно «занимаем» кулдаун игрока. Если кулдаун ещё идёт,
+    # фильтр не совпадёт, upsert попытается создать дубль и упадёт
+    # с DuplicateKeyError — по нему и определяем кулдаун.
+    try:
+        before = await tree_participants_col().find_one_and_update(
+            {
+                "chat_id": chat_id,
+                "user_id": user_id,
+                "$or": [
+                    {"last_decorated_at": None},
+                    {"last_decorated_at": {"$lte": cooldown_edge}},
+                ],
+            },
+            {
+                "$inc": {"toys_hung": 1},
+                "$set": {"last_decorated_at": current_time},
+                "$setOnInsert": {"reward_claimed": False},
+            },
+            upsert=True,
+            return_document=ReturnDocument.BEFORE,
+        )
+    except DuplicateKeyError:
+        member = await tree_participants_col().find_one(
+            {"chat_id": chat_id, "user_id": user_id}
+        )
+        last = member.get("last_decorated_at") if member else None
+        seconds_left = 0
+        if last is not None:
+            seconds_left = TREE_TOY_COOLDOWN_SECONDS - (
+                current_time - float(last)
+            )
+        return {
+            "status": "cooldown",
+            "seconds_left": max(0, seconds_left),
+            "toys": tree["toys"],
+        }
+
+    # Шаг 2: атомарно прибавляем игрушку на ёлку, не выходя за лимит.
+    updated = await tree_events_col().find_one_and_update(
+        {"_id": chat_id, "completed": False, "toys": {"$lt": TREE_GOAL}},
+        {"$inc": {"toys": 1}},
+        return_document=ReturnDocument.AFTER,
+    )
+
+    if updated is None:
+        # Ёлку успели закончить, пока мы занимали кулдаун.
+        await rollback_participant(chat_id, user_id, before)
+        tree = await get_tree(chat_id)
+        return {"status": "finished", "toys": tree["toys"]}
+
+    toys = int(updated["toys"])
+
+    if toys >= TREE_GOAL:
+        await tree_events_col().update_one(
+            {"_id": chat_id},
+            {"$set": {"completed": True}},
+        )
+        return {"status": "completed", "toys": toys}
+
+    return {"status": "ok", "toys": toys}
+
+
+async def claim_tree_reward(
+    chat_id: int,
+    user_id: int,
+    username: Optional[str],
+) -> dict:
+    """
+    Выдаёт награду за ёлку.
+
+    Возвращает {"status": ...}:
+      - "not_finished"    — ёлка ещё не украшена;
+      - "not_participant" — игрок не вешал игрушек;
+      - "already"         — награда уже получена;
+      - "ok"              — награда выдана.
+    """
+    tree = await tree_events_col().find_one({"_id": chat_id})
+
+    if tree is None or not tree_is_finished(tree):
+        return {"status": "not_finished"}
+
+    # Атомарно помечаем награду полученной — второй раз не сработает.
+    claimed = await tree_participants_col().find_one_and_update(
+        {
+            "chat_id": chat_id,
+            "user_id": user_id,
+            "toys_hung": {"$gte": 1},
+            "reward_claimed": {"$ne": True},
+        },
+        {"$set": {"reward_claimed": True}},
+    )
+
+    if claimed is None:
+        member = await tree_participants_col().find_one(
+            {"chat_id": chat_id, "user_id": user_id}
+        )
+        if member is None or int(member.get("toys_hung", 0)) < 1:
+            return {"status": "not_participant"}
+        return {"status": "already"}
+
+    # Убеждаемся, что игрок существует, и начисляем камни атомарно.
+    await get_player(user_id, username)
+    await players_col().update_one(
+        {"_id": user_id},
+        {"$inc": {"miracle_stones": TREE_REWARD_STONES}},
+    )
+
+    return {"status": "ok"}
+
+
+async def decorate_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    message = update.message
+    if message is None:
+        return
+
+    if message.chat.type not in {"group", "supergroup"}:
+        await message.reply_text(
+            "🎄 Новогоднюю ёлку украшают всем чатом!\n"
+            "🎲 Используй команду /decorate в групповом чате"
+        )
+        return
+
+    tree = await get_tree(message.chat_id)
+
+    await message.reply_text(
+        tree_text(tree["toys"]),
+        reply_markup=tree_keyboard(),
+    )
+
+
+async def tree_decorate_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    query = update.callback_query
+    message = query.message
+
+    if message is None:
+        await query.answer(
+            "⚠️ Не удалось найти сообщение с ёлкой. "
+            "Используй /decorate заново.",
+            show_alert=True,
+        )
+        return
+
+    chat_id = message.chat_id
+    user_id = query.from_user.id
+
+    result = await decorate_tree(chat_id, user_id)
+    status = result["status"]
+
+    if status == "finished":
+        await query.answer(
+            "🎄 Ивент завершён!\n"
+            "✨ Ёлка уже полностью украшена, спасибо всем участникам!",
+            show_alert=True,
+        )
+        return
+
+    if status == "cooldown":
+        await query.answer(
+            "🎄 Игрушка доступна раз в 12 часов!\n"
+            f"⏳ Подожди: {format_timer(result['seconds_left'])}",
+            show_alert=True,
+        )
+        return
+
+    # Игрушка повешена (обычная или последняя).
+    await query.answer("🎄 Игрушка повешена!")
+
+    try:
+        await query.edit_message_text(
+            tree_text(result["toys"]),
+            reply_markup=tree_keyboard(),
+        )
+    except Exception:
+        logger.info("Не удалось обновить сообщение с ёлкой.")
+
+    if status == "completed":
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=tree_reward_text(),
+            reply_markup=tree_reward_keyboard(),
+        )
+
+
+async def tree_reward_callback(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    query = update.callback_query
+    message = query.message
+
+    if message is None:
+        await query.answer(
+            "⚠️ Не удалось найти сообщение с наградой.",
+            show_alert=True,
+        )
+        return
+
+    result = await claim_tree_reward(
+        message.chat_id,
+        query.from_user.id,
+        query.from_user.username,
+    )
+    status = result["status"]
+
+    if status == "not_finished":
+        await query.answer(
+            "🎄 Ёлка ещё не украшена до конца!",
+            show_alert=True,
+        )
+        return
+
+    if status == "not_participant":
+        await query.answer(
+            "🎄 Ты не участвовал в ивенте!\n"
+            "🤌🏻 Награду получают только те, "
+            "кто повесил хотя бы одну игрушку.",
+            show_alert=True,
+        )
+        return
+
+    if status == "already":
+        await query.answer(
+            "🎁 Ты уже получил свою награду!",
+            show_alert=True,
+        )
+        return
+
+    await query.answer(
+        "🎁 Награда получена!\n"
+        f"💎 Тебе начислено камней чудес: {TREE_REWARD_STONES}",
+        show_alert=True,
+    )
+
+
+# =========================================================
+# ОБРАБОТКА КНОПОК
+# =========================================================
+
+async def callback_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    query = update.callback_query
+
+    if query.data == "change_talisman":
+        await change_talisman(update, context)
+        return
+
+    if query.data == "shop":
+        await open_shop(update, context)
+        return
+
+    if query.data.startswith("reset_cooldown:"):
+        await reset_ability_cooldown(update, context)
+        return
+
+    if query.data == "tree_decorate":
+        await tree_decorate_callback(update, context)
+        return
+
+    if query.data == "tree_reward":
+        await tree_reward_callback(update, context)
+        return
+
+    await query.answer()
+
+
+# =========================================================
+# FLASK ДЛЯ HEALTH CHECK
+# =========================================================
+
+flask_app = Flask(__name__)
+
+
+@flask_app.route("/")
+def health():
+    return "Miraculous Bot is running!"
+
+
+def run_flask() -> None:
+    port = int(os.getenv("PORT", "10000"))
+
+    flask_app.run(
+        host="0.0.0.0",
+        port=port,
+        debug=False,
+        use_reloader=False,
+    )
+
+
+# =========================================================
+# ЗАПУСК
+# =========================================================
+
+async def on_startup(application: Application) -> None:
+    await init_db()
+
+
+async def on_shutdown(application: Application) -> None:
+    await close_db()
+
+
+def main() -> None:
+    if not TOKEN:
+        raise RuntimeError("Не найден TELEGRAM_BOT_TOKEN")
+
+    if not MONGO_URL:
+        raise RuntimeError("Не найден MONGO_URL")
+
+    application = (
+        Application
+        .builder()
+        .token(TOKEN)
+        .post_init(on_startup)
+        .post_shutdown(on_shutdown)
+        .build()
+    )
+
+    # Команды.
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("profile", profile_command))
+    application.add_handler(CommandHandler("power", power))
+    application.add_handler(CommandHandler("decorate", decorate_command))
+
+    # Кнопки.
+    application.add_handler(CallbackQueryHandler(callback_handler))
+
+    # 🔧 Трекинг участников групповых чатов (для Лисицы).
+    # Только не-команды и только текст/подписи, чтобы не мешать /power.
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS
+            & ~filters.COMMAND
+            & (filters.TEXT | filters.CAPTION),
+            track_chat_participants,
+        )
+    )
+
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+
+    application.run_polling()
+
+
+if __name__ == "__main__":
+    main()
